@@ -13,7 +13,7 @@ import (
 	"github.com/golang-queue/queue"
 	"github.com/golang-queue/queue/core"
 	"github.com/golang-queue/queue/job"
-	kafkaAPI "github.com/segmentio/kafka-go"
+	kafkago "github.com/segmentio/kafka-go"
 )
 
 var _ core.Worker = (*Worker)(nil)
@@ -33,141 +33,34 @@ const (
 
 // errTaskNotSupported is returned for jobs created by queue.QueueTask: a Go
 // function can't be sent to another process through Kafka.
-var errTaskNotSupported = errors.New("kafka: function tasks can't be queued, use Queue with a message")
+var errTaskNotSupported = errors.New(
+	"kafka: function tasks can't be queued, use Queue with a message",
+)
 
-// KafkaConsumer reads jobs from the Kafka broker and hands them to the worker.
-type KafkaConsumer struct {
-	opts   options
-	reader *kafkaAPI.Reader
-	// tasks is unbuffered, so nothing is read ahead of what the queue requests.
-	tasks  chan *job.Message
-	ctx    context.Context
-	cancel context.CancelFunc
+// Worker for Kafka
+type Worker struct {
+	mu        sync.Mutex    // guards conn
+	conn      *kafkago.Conn // connection to the partition leader, nil if broken
+	tasks     chan *job.Message
+	stopFlag  atomic.Int32
+	startOnce sync.Once
+	ctx       context.Context // canceled on shutdown
+	cancel    context.CancelFunc
+	exit      chan struct{} // closed when the consumer has stopped
+	opts      options
 }
 
-// InitConsumer creates a consumer. Call GetData to start receiving messages.
-func InitConsumer(opts ...Option) *KafkaConsumer {
-	o := newOptions(opts...)
+// NewWorker connects to Kafka. Consuming starts with the first call of Request,
+// so a process that only queues jobs doesn't join the consumer group.
+func NewWorker(opts ...Option) *Worker {
 	ctx, cancel := context.WithCancel(context.Background())
-
-	return &KafkaConsumer{
-		opts:   o,
+	w := &Worker{
+		opts: newOptions(opts...),
+		// Unbuffered, so nothing is read ahead of what the queue requests.
 		tasks:  make(chan *job.Message),
 		ctx:    ctx,
 		cancel: cancel,
-		reader: kafkaAPI.NewReader(kafkaAPI.ReaderConfig{
-			Brokers: []string{o.addr},
-			Topic:   o.topic,
-			// The consumer group stores the committed offsets, so a restarted
-			// worker resumes where it stopped instead of replaying the topic.
-			// The group covers all partitions of the topic.
-			GroupID:  o.queue,
-			MinBytes: 1,
-			MaxBytes: 10e6,
-			MaxWait:  100 * time.Millisecond,
-		}),
-	}
-}
-
-// encodeMessage serializes a job for the wire. job.Message.Bytes can't be used
-// here: it exposes the raw memory of the struct, whose pointers mean nothing to
-// another process.
-func encodeMessage(task core.QueuedMessage) ([]byte, error) {
-	m, ok := task.(*job.Message)
-	if !ok {
-		msg := job.NewMessage(task)
-		m = &msg
-	}
-	if m.Task != nil {
-		return nil, errTaskNotSupported
-	}
-
-	wire := *m
-	wire.Data = nil // raw struct memory, see above
-	return json.Marshal(&wire)
-}
-
-// decodeMessage restores a job written by encodeMessage.
-func decodeMessage(value []byte) (*job.Message, error) {
-	m := &job.Message{}
-	if err := json.Unmarshal(value, m); err != nil {
-		return nil, err
-	}
-	// The queue calls job.Decode on Bytes(), so Data has to be populated.
-	m.Encode()
-	return m, nil
-}
-
-// GetData receives messages from Kafka and passes them to the queue. It blocks
-// until the consumer is stopped.
-func (kafkaConsumer *KafkaConsumer) GetData() {
-	// A closed channel tells Request that no more tasks will arrive.
-	defer close(kafkaConsumer.tasks)
-	defer func() {
-		if err := kafkaConsumer.reader.Close(); err != nil {
-			kafkaConsumer.opts.logger.Error("can't close kafka reader: ", err)
-		}
-	}()
-
-	for {
-		res, err := kafkaConsumer.reader.FetchMessage(kafkaConsumer.ctx)
-		if err != nil {
-			if kafkaConsumer.ctx.Err() != nil || errors.Is(err, io.EOF) {
-				return
-			}
-			kafkaConsumer.opts.logger.Error("can't read from kafka: ", err)
-			select {
-			case <-time.After(readRetryDelay):
-				continue
-			case <-kafkaConsumer.ctx.Done():
-				return
-			}
-		}
-
-		m, err := decodeMessage(res.Value)
-		if err != nil {
-			// Commit it anyway, otherwise it would be delivered forever.
-			kafkaConsumer.opts.logger.Errorf("skip invalid message at partition %d offset %d: %v",
-				res.Partition, res.Offset, err)
-		} else {
-			select {
-			case kafkaConsumer.tasks <- m:
-			case <-kafkaConsumer.ctx.Done():
-				// Not committed: the message is delivered again after a restart.
-				return
-			}
-		}
-		kafkaConsumer.commit(res)
-	}
-}
-
-// commit marks the message as consumed. It doesn't use the consumer's context,
-// so a message handed over right before a shutdown is still committed.
-func (kafkaConsumer *KafkaConsumer) commit(msg kafkaAPI.Message) {
-	ctx, cancel := context.WithTimeout(context.Background(), ioTimeout)
-	defer cancel()
-	if err := kafkaConsumer.reader.CommitMessages(ctx, msg); err != nil {
-		kafkaConsumer.opts.logger.Error("can't commit kafka offset: ", err)
-	}
-}
-
-// Worker is the Kafka backend for the queue.
-type Worker struct {
-	stopFlag int32
-	opts     options
-
-	mu   sync.Mutex     // guards conn
-	conn *kafkaAPI.Conn // connection to the partition leader, nil if broken
-
-	kafkaConsumer *KafkaConsumer
-	consumerDone  chan struct{} // closed when GetData has returned
-}
-
-// NewWorker connects to Kafka and starts consuming in the background.
-func NewWorker(opts ...Option) *Worker {
-	w := &Worker{
-		opts:         newOptions(opts...),
-		consumerDone: make(chan struct{}),
+		exit:   make(chan struct{}),
 	}
 
 	var err error
@@ -176,38 +69,109 @@ func NewWorker(opts ...Option) *Worker {
 		w.opts.logger.Fatal("can't connect kafka: ", err)
 	}
 
-	w.kafkaConsumer = InitConsumer(opts...)
-	go func() {
-		defer close(w.consumerDone)
-		w.kafkaConsumer.GetData()
-	}()
-
 	return w
 }
 
 // dial connects to the leader of the configured partition.
-func (w *Worker) dial() (*kafkaAPI.Conn, error) {
+func (w *Worker) dial() (*kafkago.Conn, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), ioTimeout)
 	defer cancel()
 
 	// Don't set a Resolver: kafka-go would then dial only the first address of
 	// the host, e.g. [::1] for localhost, without falling back to the others.
-	return (&kafkaAPI.Dialer{}).DialLeader(ctx, w.opts.network, w.opts.addr, w.opts.topic, w.opts.partition)
+	return (&kafkago.Dialer{}).DialLeader(
+		ctx,
+		w.opts.network,
+		w.opts.addr,
+		w.opts.topic,
+		w.opts.partition,
+	)
 }
 
-// Run start the worker
-func (w *Worker) Run(ctx context.Context, task core.QueuedMessage) error {
-	return w.opts.runFunc(ctx, task)
+func (w *Worker) startConsumer() {
+	w.startOnce.Do(func() {
+		reader := kafkago.NewReader(kafkago.ReaderConfig{
+			Brokers: []string{w.opts.addr},
+			Topic:   w.opts.topic,
+			// The consumer group stores the committed offsets, so a restarted
+			// worker resumes where it stopped instead of replaying the topic.
+			// The group covers all partitions of the topic.
+			GroupID:  w.opts.group,
+			MinBytes: 1,
+			MaxBytes: 10e6,
+			MaxWait:  100 * time.Millisecond,
+		})
+
+		go w.fetchTask(reader)
+	})
+}
+
+// fetchTask passes messages from Kafka to Request until the worker is stopped.
+func (w *Worker) fetchTask(reader *kafkago.Reader) {
+	defer close(w.exit)
+	// A closed channel tells Request that no more tasks will arrive.
+	defer close(w.tasks)
+	defer func() {
+		if err := reader.Close(); err != nil {
+			w.opts.logger.Error("can't close kafka reader: ", err)
+		}
+	}()
+
+	for {
+		msg, err := reader.FetchMessage(w.ctx)
+		if err != nil {
+			if w.ctx.Err() != nil || errors.Is(err, io.EOF) {
+				return
+			}
+			w.opts.logger.Error("can't read from kafka: ", err)
+			select {
+			case <-time.After(readRetryDelay):
+				continue
+			case <-w.ctx.Done():
+				return
+			}
+		}
+
+		var task job.Message
+		if err := json.Unmarshal(msg.Value, &task); err != nil {
+			// Commit it anyway, otherwise it would be delivered forever.
+			w.opts.logger.Errorf("skip invalid message at partition %d offset %d: %v",
+				msg.Partition, msg.Offset, err)
+		} else {
+			select {
+			case w.tasks <- &task:
+			case <-w.ctx.Done():
+				// Not committed: the message is delivered again after a restart.
+				return
+			}
+		}
+		w.commit(reader, msg)
+	}
+}
+
+// commit marks the message as consumed. It doesn't use the worker's context, so
+// a message handed over right before a shutdown is still committed.
+func (w *Worker) commit(reader *kafkago.Reader, msg kafkago.Message) {
+	ctx, cancel := context.WithTimeout(context.Background(), ioTimeout)
+	defer cancel()
+	if err := reader.CommitMessages(ctx, msg); err != nil {
+		w.opts.logger.Error("can't commit kafka offset: ", err)
+	}
 }
 
 // Shutdown stops the consumer and closes the connections to Kafka.
 func (w *Worker) Shutdown() error {
-	if !atomic.CompareAndSwapInt32(&w.stopFlag, 0, 1) {
+	if !w.stopFlag.CompareAndSwap(0, 1) {
 		return queue.ErrQueueShutdown
 	}
 
-	w.kafkaConsumer.cancel()
-	<-w.consumerDone
+	w.cancel()
+	// If the consumer was never started, make sure that it can't start anymore.
+	w.startOnce.Do(func() {
+		close(w.tasks)
+		close(w.exit)
+	})
+	<-w.exit
 
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -220,14 +184,13 @@ func (w *Worker) Shutdown() error {
 }
 
 // Queue send notification to queue
-func (w *Worker) Queue(task core.QueuedMessage) error {
-	value, err := encodeMessage(task)
-	if err != nil {
-		return err
+func (w *Worker) Queue(task core.TaskMessage) error {
+	if m, ok := task.(*job.Message); ok && m.Task != nil {
+		return errTaskNotSupported
 	}
-	msg := kafkaAPI.Message{
+	msg := kafkago.Message{
 		Time:  time.Now().Truncate(time.Millisecond),
-		Value: value,
+		Value: task.Bytes(),
 	}
 
 	w.mu.Lock()
@@ -260,9 +223,9 @@ func retryWrite(reused bool, write func() error) error {
 
 // write sends the message, dialing first if there is no usable connection.
 // The caller must hold w.mu.
-func (w *Worker) write(msg kafkaAPI.Message) (err error) {
+func (w *Worker) write(msg kafkago.Message) (err error) {
 	// Checked under the lock, so that no connection is opened after Shutdown.
-	if atomic.LoadInt32(&w.stopFlag) == 1 {
+	if w.stopFlag.Load() == 1 {
 		return queue.ErrQueueShutdown
 	}
 
@@ -291,32 +254,36 @@ func (w *Worker) write(msg kafkaAPI.Message) (err error) {
 // isLeaderError reports whether the partition has no leader yet or the leader
 // has moved. The broker has not stored the message in this case.
 func isLeaderError(err error) bool {
-	return errors.Is(err, kafkaAPI.NotLeaderForPartition) || errors.Is(err, kafkaAPI.LeaderNotAvailable)
+	return errors.Is(err, kafkago.NotLeaderForPartition) ||
+		errors.Is(err, kafkago.LeaderNotAvailable)
 }
 
 // isStaleConn reports whether a write failed because of the connection, and not
 // because the broker rejected the message or was too slow to answer.
 func isStaleConn(err error) bool {
-	if _, ok := errors.AsType[kafkaAPI.Error](err); ok {
+	if _, ok := errors.AsType[kafkago.Error](err); ok {
 		return false
 	}
 	netErr, ok := errors.AsType[net.Error](err)
 	return !ok || !netErr.Timeout()
 }
 
-// Request returns the next task. The goroutines started by the queue call it
-// whenever a worker is free.
-func (w *Worker) Request() (core.QueuedMessage, error) {
-	timer := time.NewTimer(requestTimeout)
-	defer timer.Stop()
+// Run start the worker
+func (w *Worker) Run(ctx context.Context, task core.TaskMessage) error {
+	return w.opts.runFunc(ctx, task)
+}
+
+// Request a new task
+func (w *Worker) Request() (core.TaskMessage, error) {
+	w.startConsumer()
 
 	select {
-	case task, ok := <-w.kafkaConsumer.tasks:
+	case task, ok := <-w.tasks:
 		if !ok {
 			return nil, queue.ErrQueueHasBeenClosed
 		}
 		return task, nil
-	case <-timer.C:
+	case <-time.After(requestTimeout):
 		return nil, queue.ErrNoTaskInQueue
 	}
 }

@@ -11,13 +11,15 @@ import (
 // Option for queue system
 type Option func(*options)
 
+const defaultName = "golang-queue"
+
 type options struct {
-	runFunc     func(context.Context, core.QueuedMessage) error
+	runFunc     func(context.Context, core.TaskMessage) error
 	logger      queue.Logger
 	addr        string
 	network     string
-	queue       string
 	topic       string
+	group       string
 	partition   int // partition that new jobs are written to
 	compression compress.Codec
 }
@@ -51,11 +53,11 @@ func WithPartition(partition int) Option {
 	}
 }
 
-// WithQueue setup the queue name, which is used as the Kafka consumer group.
-// Workers with the same name share the jobs of the topic.
-func WithQueue(val string) Option {
+// WithGroup setup the Kafka consumer group. Workers of the same group share the
+// jobs of the topic.
+func WithGroup(name string) Option {
 	return func(w *options) {
-		w.queue = val
+		w.group = name
 	}
 }
 
@@ -67,7 +69,7 @@ func WithCompress(compress compress.Codec) Option {
 }
 
 // WithRunFunc setup the run func of queue
-func WithRunFunc(fn func(context.Context, core.QueuedMessage) error) Option {
+func WithRunFunc(fn func(context.Context, core.TaskMessage) error) Option {
 	return func(w *options) {
 		w.runFunc = fn
 	}
@@ -84,22 +86,23 @@ func newOptions(opts ...Option) options {
 	defaultOpts := options{
 		addr:    "localhost:9092",
 		network: "tcp",
-		queue:   "golang-queue",
-		topic:   "golang-queue",
+		topic:   defaultName,
+		group:   defaultName,
 		logger:  queue.NewLogger(),
-		runFunc: func(context.Context, core.QueuedMessage) error {
+		runFunc: func(context.Context, core.TaskMessage) error {
 			return nil
 		},
 	}
 
+	// Loop through each option
 	for _, opt := range opts {
 		// Call the option giving the instantiated
 		opt(&defaultOpts)
 	}
 
 	// An empty name would disable the consumer group and its stored offsets.
-	if defaultOpts.queue == "" {
-		defaultOpts.queue = "golang-queue"
+	if defaultOpts.group == "" {
+		defaultOpts.group = defaultName
 	}
 
 	return defaultOpts
