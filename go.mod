@@ -2,7 +2,7 @@ module github.com/golang-queue/kafka
 
 // go 1.22.0
 
-go 1.18
+go 1.26
 
 // require (
 // 	github.com/golang-queue/queue v0.1.4-0.20221230133718-0314ef173f98
