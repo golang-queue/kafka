@@ -25,6 +25,10 @@ const (
 	requestTimeout = time.Second
 	// readRetryDelay is the pause between two failed reads.
 	readRetryDelay = time.Second
+	// maxWriteAttempts and leaderRetryDelay bound the wait for a partition leader:
+	// the delay doubles after every attempt, about 1.5 seconds in total.
+	maxWriteAttempts = 5
+	leaderRetryDelay = 100 * time.Millisecond
 )
 
 // errTaskNotSupported is returned for jobs created by queue.QueueTask: a Go
@@ -311,14 +315,29 @@ func (w *Worker) Queue(task core.QueuedMessage) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	reused := w.conn != nil
-	err = w.write(msg)
-	if err != nil && reused && isStaleConn(err) {
-		// The broker closes idle connections and leaders can move, so try once
-		// more on a new connection.
-		err = w.write(msg)
+	return retryWrite(w.conn != nil, func() error { return w.write(msg) })
+}
+
+// retryWrite calls write again if the error is expected to go away on a new
+// connection. reused tells whether the first call uses an existing connection.
+func retryWrite(reused bool, write func() error) error {
+	delay := leaderRetryDelay
+	for attempt := 1; ; attempt++ {
+		err := write()
+		switch {
+		case err == nil:
+			return nil
+		case isLeaderError(err) && attempt < maxWriteAttempts:
+			// A new leader needs a moment to take over, also for a new topic.
+			time.Sleep(delay)
+			delay *= 2
+		case reused && isStaleConn(err):
+			// The broker closes idle connections, so try once more right away.
+		default:
+			return err
+		}
+		reused = false
 	}
-	return err
 }
 
 // write sends the message, dialing first if there is no usable connection.
@@ -351,15 +370,20 @@ func (w *Worker) write(msg kafkaAPI.Message) (err error) {
 	return err
 }
 
+// isLeaderError reports whether the partition has no leader yet or the leader
+// has moved. The broker has not stored the message in this case.
+func isLeaderError(err error) bool {
+	return errors.Is(err, kafkaAPI.NotLeaderForPartition) || errors.Is(err, kafkaAPI.LeaderNotAvailable)
+}
+
 // isStaleConn reports whether a write failed because of the connection, and not
 // because the broker rejected the message or was too slow to answer.
 func isStaleConn(err error) bool {
-	var kafkaErr kafkaAPI.Error
-	if errors.As(err, &kafkaErr) {
-		return kafkaErr == kafkaAPI.NotLeaderForPartition
+	if _, ok := errors.AsType[kafkaAPI.Error](err); ok {
+		return false
 	}
-	var netErr net.Error
-	return !errors.As(err, &netErr) || !netErr.Timeout()
+	netErr, ok := errors.AsType[net.Error](err)
+	return !ok || !netErr.Timeout()
 }
 
 // Request returns the next task. The goroutines started by the queue call it

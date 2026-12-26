@@ -3,6 +3,7 @@ package kafka
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"testing"
 	"time"
@@ -95,6 +96,36 @@ func TestEncodeMessage(t *testing.T) {
 	task := job.NewTask(func(context.Context) error { return nil })
 	_, err = encodeMessage(&task)
 	assert.ErrorIs(t, err, errTaskNotSupported)
+}
+
+func TestRetryWrite(t *testing.T) {
+	notLeader := fmt.Errorf("write: %w", kafkaAPI.NotLeaderForPartition)
+	tests := []struct {
+		name   string
+		reused bool
+		errs   []error // results of the consecutive writes
+		want   error
+	}{
+		{"success", true, []error{nil}, nil},
+		{"leader not ready", false, []error{notLeader, kafkaAPI.LeaderNotAvailable, nil}, nil},
+		{"no leader", false, []error{notLeader, notLeader, notLeader, notLeader, notLeader}, notLeader},
+		{"stale connection", true, []error{io.EOF, nil}, nil},
+		{"broken twice", true, []error{io.EOF, io.EOF}, io.EOF},
+		{"new connection", false, []error{io.EOF}, io.EOF},
+		{"rejected", true, []error{kafkaAPI.MessageSizeTooLarge}, kafkaAPI.MessageSizeTooLarge},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			calls := 0
+			err := retryWrite(tt.reused, func() error {
+				calls++
+				return tt.errs[calls-1]
+			})
+			assert.Equal(t, tt.want, err)
+			assert.Equal(t, len(tt.errs), calls)
+		})
+	}
 }
 
 func TestWorker(t *testing.T) {
