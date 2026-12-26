@@ -18,11 +18,11 @@ type options struct {
 	network     string
 	queue       string
 	topic       string
-	partition   int //kafka's partition
+	partition   int // partition that new jobs are written to
 	compression compress.Codec
 }
 
-// WithAddr setup the URI
+// WithAddr setup the broker address as "host" or "host:port", the default port is 9092
 func WithAddr(addr string) Option {
 	return func(w *options) {
 		w.addr = addr
@@ -42,14 +42,16 @@ func WithTopic(topic string) Option {
 	}
 }
 
-// WithPartition setup the partition
+// WithPartition setup the partition that new jobs are written to. Jobs are
+// consumed from all partitions of the topic.
 func WithPartition(partition int) Option {
 	return func(w *options) {
 		w.partition = partition
 	}
 }
 
-// WithQueue setup the queue name
+// WithQueue setup the queue name, which is used as the Kafka consumer group.
+// Workers with the same name share the jobs of the topic.
 func WithQueue(val string) Option {
 	return func(w *options) {
 		w.queue = val
@@ -78,11 +80,25 @@ func WithLogger(l queue.Logger) Option {
 }
 
 func newOptions(opts ...Option) options {
-	defaultOpts := options{}
+	defaultOpts := options{
+		addr:    "localhost:9092",
+		network: "tcp",
+		queue:   "golang-queue",
+		topic:   "golang-queue",
+		logger:  queue.NewLogger(),
+		runFunc: func(context.Context, core.QueuedMessage) error {
+			return nil
+		},
+	}
 
 	for _, opt := range opts {
 		// Call the option giving the instantiated
 		opt(&defaultOpts)
+	}
+
+	// An empty name would disable the consumer group and its stored offsets.
+	if defaultOpts.queue == "" {
+		defaultOpts.queue = "golang-queue"
 	}
 
 	return defaultOpts

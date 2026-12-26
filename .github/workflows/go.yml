@@ -12,9 +12,9 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v3
       - name: Setup golangci-lint
-        uses: golangci/golangci-lint-action@v3
+        uses: golangci/golangci-lint-action@v9
         with:
-          version: latest
+          version: v2.14.0
           args: --verbose
 
   # Label of the container job
@@ -22,7 +22,7 @@ jobs:
     strategy:
       matrix:
         os: [ubuntu-latest]
-        go: [1.17, 1.18, 1.19, '1.20']
+        go: ['1.18', '1.19', '1.20']
         include:
           - os: ubuntu-latest
             go-build: ~/.cache/go-build
@@ -31,6 +31,18 @@ jobs:
     env:
       GO111MODULE: on
       GOPROXY: https://proxy.golang.org
+      # Without this address the tests that need a broker are skipped.
+      KAFKA_ADDR: localhost:9092
+    services:
+      kafka:
+        image: apache/kafka:3.9.0
+        ports:
+          - 9092:9092
+        options: >-
+          --health-cmd "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092"
+          --health-interval 10s
+          --health-timeout 10s
+          --health-retries 10
 
     steps:
       - name: Set up Go ${{ matrix.go }}
@@ -51,14 +63,6 @@ jobs:
           key: ${{ runner.os }}-go-${{ hashFiles('**/go.sum') }}
           restore-keys: |
             ${{ runner.os }}-go-
-
-    #   - uses: mer-team/rabbitmq-mng-action@v1.2
-    #     with:
-    #       RABBITMQ_USER: 'guest'
-    #       RABBITMQ_PASS: 'guest'
-    #       RABBITMQ_PORT: 5672
-    #       RABBITMQ_MNG_PORT: 15672
-    #       RABBITMQ_TAG: '3-management-alpine'
 
       - name: Run Tests
         run: |
