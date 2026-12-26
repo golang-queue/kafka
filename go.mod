@@ -1,17 +1,7 @@
 module github.com/golang-queue/kafka
 
-// go 1.22.0
-
 go 1.26
 
-// require (
-// 	github.com/golang-queue/queue v0.1.4-0.20221230133718-0314ef173f98
-// 	github.com/segmentio/kafka-go v0.4.47
-// 	github.com/stretchr/testify v1.8.4
-// 	go.uber.org/goleak v1.2.1
-// )
-
-//														  0c677f44188bc2c3e6a
 require (
 	github.com/golang-queue/queue v0.1.4-0.20240218073423-0c677f44188b
 	github.com/segmentio/kafka-go v0.4.47
