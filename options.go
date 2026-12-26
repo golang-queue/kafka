@@ -29,6 +29,7 @@ func WithAddr(addr string) Option {
 	}
 }
 
+// WithNetwork setup the network used to dial the broker, the default is "tcp"
 func WithNetwork(network string) Option {
 	return func(w *options) {
 		w.network = network
@@ -58,7 +59,7 @@ func WithQueue(val string) Option {
 	}
 }
 
-// WithAddr setup the URI
+// WithCompress setup the compression codec for new jobs
 func WithCompress(compress compress.Codec) Option {
 	return func(w *options) {
 		w.compression = compress

@@ -45,11 +45,6 @@ type KafkaConsumer struct {
 	cancel context.CancelFunc
 }
 
-type ConnWaitGroup struct {
-	DialFunc func(context.Context, string, string) (net.Conn, error)
-	sync.WaitGroup
-}
-
 // InitConsumer creates a consumer. Call GetData to start receiving messages.
 func InitConsumer(opts ...Option) *KafkaConsumer {
 	o := newOptions(opts...)
@@ -73,83 +68,6 @@ func InitConsumer(opts ...Option) *KafkaConsumer {
 		}),
 	}
 }
-
-// func newLocalClient(address string) (*kafkaAPI.Client, func()) {
-// 	return newClient(kafkaAPI.TCP(address))
-// }
-
-// func newClient(addr net.Addr) (*kafkaAPI.Client, func()) {
-// 	conns := &ktesting.ConnWaitGroup{
-// 		DialFunc: (&net.Dialer{}).DialContext,
-// 	}
-
-// 	transport := &kafkaAPI.Transport{
-// 		Dial:     conns.Dial,
-// 		Resolver: kafkaAPI.NewBrokerResolver(nil),
-// 	}
-
-// 	client := &kafkaAPI.Client{
-// 		Addr:      addr,
-// 		Timeout:   5 * time.Second,
-// 		Transport: transport,
-// 	}
-
-// 	return client, func() { transport.CloseIdleConnections(); conns.Wait() }
-// }
-
-// func newLocalClientAndTopic(address string, topic string, partition int) (*kafkaAPI.Client, func()) {
-// 	//topic := makeTopic()
-// 	client, shutdown := newLocalClientWithTopic(address, topic, partition)
-// 	return client, shutdown
-// }
-
-// func newLocalClientWithTopic(address string, topic string, partitions int) (*kafkaAPI.Client, func()) {
-// 	client, shutdown := newLocalClient(address)
-// 	if err := clientCreateTopic(client, topic, partitions); err != nil {
-// 		shutdown()
-// 		panic(err)
-// 	}
-// 	return client, func() {
-// 		client.DeleteTopics(context.Background(), &kafkaAPI.DeleteTopicsRequest{
-// 			Topics: []string{topic},
-// 		})
-// 		shutdown()
-// 	}
-// }
-
-// func clientCreateTopic(client *kafkaAPI.Client, topic string, partitions int) error {
-// 	_, err := client.CreateTopics(context.Background(), &kafkaAPI.CreateTopicsRequest{
-// 		Topics: []kafkaAPI.TopicConfig{{
-// 			Topic:             topic,
-// 			NumPartitions:     partitions,
-// 			ReplicationFactor: 1,
-// 		}},
-// 	})
-// 	if err != nil {
-// 		return err
-// 	}
-
-// 	// Topic creation seems to be asynchronous. Metadata for the topic partition
-// 	// layout in the cluster is available in the controller before being synced
-// 	// with the other brokers, which causes "Error:[3] Unknown Topic Or Partition"
-// 	// when sending requests to the partition leaders.
-// 	//
-// 	// This loop will wait up to 2 seconds polling the cluster until no errors
-// 	// are returned.
-// 	for i := 0; i < 20; i++ {
-// 		r, err := client.Fetch(context.Background(), &kafkaAPI.FetchRequest{
-// 			Topic:     topic,
-// 			Partition: 0,
-// 			Offset:    0,
-// 		})
-// 		if err == nil && r.Error == nil {
-// 			break
-// 		}
-// 		time.Sleep(100 * time.Millisecond)
-// 	}
-
-// 	return nil
-// }
 
 // encodeMessage serializes a job for the wire. job.Message.Bytes can't be used
 // here: it exposes the raw memory of the struct, whose pointers mean nothing to
